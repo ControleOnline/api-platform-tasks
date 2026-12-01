@@ -1,20 +1,14 @@
 {
-  "version": "1.0.13",
+  "version": "1.0.14",
   "rc": 1,
-  "branch": "rc/1.0.13-rc.1",
-  "baseMaster": "56dd8299fd591da5c49706ce5cf7177e22a8badf",
-  "baseTag": "v1.0.12",
+  "branch": "rc/1.0.14-rc.1",
+  "baseMaster": "e3852d7bd5b1865e2245980b9e6a553efee93f76",
+  "baseTag": "v1.0.13",
   "tasks": [
-    1761
+    1764
   ],
-  "taskRepository": "ControleOnline/app-community",
   "frozen": true,
   "repositories": {
-    "ControleOnline/api-platform-tasks": "56a175f96f4733617fc551a7dfb0fa9a629893ad"
-  },
-  "sources": {
-    "versão de produção v1.0.10": "2ae010840c157ed84912132fcdbf5d419b130474",
-    "staging": "552016e5c4bb02c6a41844036d9a428000268ff7",
-    "dev": "9ec2b6dd17fed5ab76a65800ebbdc6a2fbbc6436"
+    "ControleOnline/api-platform-tasks": "973e3505963010cface5c1608331929e4f7af502"
   }
 }
