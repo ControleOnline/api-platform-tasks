@@ -66,7 +66,7 @@ class TicketAttendanceService
         $link = new PeopleLink();
         $link->setCompany($company);
         $link->setPeople($people);
-        $link->setLinkType(PeopleLink::EMPLOYEE_LINK);
+        $link->setLinkType('employee'); // EMPLOYEE_LINK is the list used in searches, not a value
         $this->manager->persist($link);
         $user = new User();
         $user->setUsername(mb_substr(sprintf('ia-%s-%d', $type, $company->getId()), 0, 50));
