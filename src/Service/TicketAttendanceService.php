@@ -50,17 +50,26 @@ class TicketAttendanceService
         return $company instanceof People && $this->first($company, (string) $task->getType()) === 'ai' && $this->companyHasAi($company);
     }
 
-    /** The AI person of this kind of request (created on first use). */
+    /**
+     * The AI person of this kind of request (created on first use). Its name is the one configured in the
+     * MANAGER; without one, the company's name (app-community#1771). AI people still carrying the old
+     * generic names ("Assistente de Suporte IA") take the company's name.
+     */
     public function aiPeople(People $company, string $type): People
     {
         $id = (int) ($this->all($company)[$type]['ai_people'] ?? 0);
         $people = $id ? $this->manager->getRepository(People::class)->find($id) : null;
         if ($people instanceof People) {
+            if (in_array(trim((string) $people->getName()), self::DEFAULT_NAMES, true)) {
+                $people->setName(self::companyName($company));
+                $this->manager->flush();
+            }
+
             return $people;
         }
 
         $people = new People();
-        $people->setName(self::DEFAULT_NAMES[$type] ?? 'Assistente IA');
+        $people->setName(self::companyName($company));
         $people->setPeopleType('F');
         $this->manager->persist($people);
         $link = new PeopleLink();
@@ -122,15 +131,23 @@ class TicketAttendanceService
             if (array_key_exists('welcome', $row)) {
                 $changes[$type]['welcome'] = mb_substr(trim((string) $row['welcome']), 0, 2000);
             }
-            $name = trim((string) ($row['ai_name'] ?? ''));
-            if ($name !== '') {
-                $this->aiPeople($company, $type)->setName(mb_substr($name, 0, 60));
+            // Cleared name: back to the company's name.
+            if (array_key_exists('ai_name', $row)) {
+                $name = trim((string) $row['ai_name']);
+                $this->aiPeople($company, $type)->setName(mb_substr($name !== '' ? $name : self::companyName($company), 0, 60));
                 $this->manager->flush();
             }
         }
         $this->store($company, $changes);
 
         return $this->settings($company);
+    }
+
+    public static function companyName(People $company): string
+    {
+        $name = trim((string) ($company->getAlias() ?: $company->getName()));
+
+        return mb_substr($name !== '' ? $name : 'Assistente', 0, 60);
     }
 
     /** An enabled provider with an API key in the company's ai-providers config. */
