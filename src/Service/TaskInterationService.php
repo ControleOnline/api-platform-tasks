@@ -27,6 +27,7 @@ class TaskInterationService
     private AutomationMessagesService $automationMessagesService,
     private ?TicketRulesService $ticketRules = null,
     private ?TicketAttendanceService $attendance = null,
+    private ?ConversationContextService $contexts = null,
   ) {}
 
   public function addClientInteration(MessageInterface $message, Connection $connection, string $type): TaskInteration
@@ -52,8 +53,11 @@ class TaskInterationService
    * Every inbound customer message (WhatsApp official/QR or e-mail) enters here.
    *
    * - joins the customer's open conversation in ia|relationship|support, if any;
-   * - otherwise opens one: "ia" with an AI assigned when the company has an AI configured,
-   *   or the connection type (relationship/support) for humans only;
+   * - otherwise opens one: "ia" with an AI assigned when the company has an AI configured;
+   *   for humans, in the company's attendance context (app-community#1764). With more than one
+   *   context enabled the request is born without context and answers with a simple menu (no AI);
+   *   once the customer picks it, the same request gets the context and follows the normal flow
+   *   (open status, responsible by the distribution rules or AI first, context welcome);
    * - remembers the destination and the connection it came through ("conn:{id}"),
    *   so every reply leaves through the same number/mailbox.
    */
@@ -74,21 +78,111 @@ class TaskInterationService
       $provider = $connection->getPeople();
 
       $task = $this->findOpenConversationTask($provider, $client);
+      $triage = null;
       if (!$task) {
-        $type = $aiAvailable ? 'ia' : (in_array($connection->getType(), ['relationship', 'support'], true) ? $connection->getType() : 'support');
-        $task = $this->discoveryOpenTask($provider, $client, $client, $type, $destination);
-        if ($aiAvailable) $task->setAiAgent('auto');
-        if (!$task->getName())
-          $task->setName(mb_substr(($isEmail ? 'E-mail ' : 'WhatsApp ') . ($name ?: $destination), 0, 50));
+        $type = 'ia';
+        if (!$aiAvailable) {
+          $contexts = $this->contexts ? $this->contexts->enabledContexts($provider) : [TicketRulesService::SUPPORT];
+          $type = $contexts[0];
+          if (count($contexts) > 1) {
+            $triage = $this->findOpenConversationTask($provider, $client, [ConversationContextService::TRIAGE_TYPE]);
+            $choice = $triage ? $this->contexts->resolveChoice($message->getMessageContent()->getBody(), $contexts) : null;
+            if (!$choice) {
+              // First message, or a reply that is not an option: (re)send the menu.
+              $menu = $this->contexts->menuText($contexts, (bool) $triage);
+              $triage = $triage ?: $this->openConversation($provider, $client, ConversationContextService::TRIAGE_TYPE, $destination, $name, $isEmail);
+              $this->rememberChannel($triage, $destination, $connection);
+              $menuFor = $triage;
+              return $this->addInteration($client, $message, $triage, 'comment', 'public');
+            }
+            $task = $this->fillContext($triage, $choice);
+            $welcomeFor = $task;
+          }
+        }
+        if (!$task) {
+          $task = $this->openConversation($provider, $client, $type, $destination, $name, $isEmail);
+          if ($aiAvailable) $task->setAiAgent('auto');
+        }
       }
-      $task->addAnnounce($destination);
-      $task->addAnnounce(self::CONNECTION_MARKER . $connection->getId());
-      $task->setAlterDate(new \DateTime('now'));
+      $this->rememberChannel($task, $destination, $connection);
 
       return $this->addInteration($client, $message, $task, 'comment', 'public');
     } finally {
       $this->notify = true;
+      if (isset($menuFor, $menu)) $this->sendCompanyMessage($menuFor, $menu);
+      if (isset($welcomeFor)) $this->sendContextWelcome($welcomeFor);
     }
+  }
+
+  private function openConversation(People $provider, People $client, string $type, string $destination, string $name, bool $isEmail): Task
+  {
+    $task = $this->discoveryOpenTask($provider, $client, $client, $type, $destination);
+    if (!$task->getName())
+      $task->setName(mb_substr(($isEmail ? 'E-mail ' : 'WhatsApp ') . ($name ?: $destination), 0, 50));
+
+    return $task;
+  }
+
+  /** Destination and the connection it came through, so replies leave through the same number/mailbox. */
+  private function rememberChannel(Task $task, string $destination, Connection $connection): void
+  {
+    $task->addAnnounce($destination);
+    $task->addAnnounce(self::CONNECTION_MARKER . $connection->getId());
+    $task->setAlterDate(new \DateTime('now'));
+  }
+
+  /**
+   * The request born without context gets one and starts like a new request of that context:
+   * open status, AI first or a responsible picked by the distribution rules (same as TaskService::prePersist).
+   */
+  public function fillContext(Task $task, string $type): Task
+  {
+    $task->setType($type);
+    $task->setTaskStatus($this->statusService->discoveryStatus('open', 'open', $type));
+    if (TicketRulesService::isTicket($task) && !$task->getTaskFor() && !$task->getAiAgent() && $task->getProvider()) {
+      if ($this->attendance?->aiFirst($task)) {
+        $task->setAiAgent('auto');
+      } elseif ($responsible = $this->ticketRules?->pickResponsible($task)) {
+        $task->setTaskFor($responsible);
+      }
+    }
+    $this->manager->flush();
+
+    return $task;
+  }
+
+  /** Human-first requests: the context's welcome (AI-first ones get it from McpChat before the first answer). */
+  private function sendContextWelcome(Task $task): void
+  {
+    if (!$this->attendance || $task->getAiAgent() || !$task->getProvider()) return;
+    $text = $this->attendance->welcome($task->getProvider(), (string) $task->getType());
+    if ($text === null) return;
+    $author = $this->attendance->aiPeople($task->getProvider(), (string) $task->getType());
+    if ($this->manager->getRepository(TaskInteration::class)->count(['task' => $task, 'registeredBy' => $author]) > 0) return;
+
+    $row = new TaskInteration();
+    $row->setTask($task);
+    $row->setRegisteredBy($author);
+    $row->setType('comment');
+    $row->setBody($text);
+    $row->setVisibility('public');
+    $this->manager->persist($row);
+    $this->manager->flush();
+  }
+
+  /** Public message from the company itself (no AI involved); notifyClient delivers it. */
+  private function sendCompanyMessage(Task $task, string $body): TaskInteration
+  {
+    $row = new TaskInteration();
+    $row->setTask($task);
+    $row->setRegisteredBy($task->getProvider());
+    $row->setType('comment');
+    $row->setBody($body);
+    $row->setVisibility('public');
+    $this->manager->persist($row);
+    $this->manager->flush();
+
+    return $row;
   }
 
   public function addInteration(People $registredBy, MessageInterface $message, Task $task, string $type, ?string $visibility = 'private'): TaskInteration
@@ -148,11 +242,13 @@ class TaskInterationService
     return $task;
   }
 
-  public function searchConnectionFromPeople(People $people, string $type, $mainConnection = false): ?Connection
+  /** A WhatsApp connection of the company (any context: one number serves them all, app-community#1764). */
+  public function searchConnectionFromPeople(People $people, $mainConnection = false): ?Connection
   {
-    $connection =  $this->manager->getRepository(Connection::class)->findOneBy(['type' => $type, 'people' => $people]);
+    $channels = [Connection::CHANNEL_WHATSAPP_OFFICIAL, Connection::CHANNEL_WHATSAPP];
+    $connection = $this->manager->getRepository(Connection::class)->findOneBy(['channel' => $channels, 'people' => $people]);
     if (!$connection && $mainConnection)
-      $connection =  $this->manager->getRepository(Connection::class)->findOneBy(['type' => $type, 'people' => $this->domainService->getPeopleDomain()->getPeople()]);
+      $connection = $this->manager->getRepository(Connection::class)->findOneBy(['channel' => $channels, 'people' => $this->domainService->getPeopleDomain()->getPeople()]);
 
     return $connection;
   }
@@ -270,14 +366,10 @@ class TaskInterationService
     $wantsEmail = $this->phoneDestinations($announce) === [] && $this->emailDestinations($announce) !== [];
     foreach ($this->manager->getRepository(Connection::class)->findBy(['people' => $provider]) as $connection) {
       $isEmail = method_exists($connection, 'isEmail') && $connection->isEmail();
-      if ($isEmail === $wantsEmail && $connection->getType() === $task->getType()) return $connection;
-    }
-    foreach ($this->manager->getRepository(Connection::class)->findBy(['people' => $provider]) as $connection) {
-      $isEmail = method_exists($connection, 'isEmail') && $connection->isEmail();
       if ($isEmail === $wantsEmail) return $connection;
     }
 
-    return $wantsEmail ? null : $this->searchConnectionFromPeople($provider, (string) $task->getType(), true);
+    return $wantsEmail ? null : $this->searchConnectionFromPeople($provider, true);
   }
 
   /** @return list<string> */
