@@ -218,13 +218,19 @@ class TaskInterationService
     $openStatus = $this->statusService->discoveryStatus('open', 'open', $type);
     $pendingStatus = $this->statusService->discoveryStatus('pending', 'pending', $type);
 
-    $task = $this->manager->getRepository(Task::class)->findOneBy([
+    $task = null;
+    foreach ($this->manager->getRepository(Task::class)->findBy([
       'taskStatus' => [$openStatus, $pendingStatus],
       'provider' => $provider,
       'client' => $client,
       'registeredBy' => $registredBy,
       'type' => $type
-    ]);
+    ], ['id' => 'DESC'], 20) as $candidate) {
+      if (!self::isInternalChat($candidate)) {
+        $task = $candidate;
+        break;
+      }
+    }
 
     if (!$task) {
       $task = new Task();
@@ -274,12 +280,28 @@ class TaskInterationService
       $statuses[] = $this->statusService->discoveryStatus('pending', 'pending', $type);
     }
 
-    return $this->manager->getRepository(Task::class)->findOneBy([
+    $tasks = $this->manager->getRepository(Task::class)->findBy([
       'taskStatus' => $statuses,
       'provider' => $provider,
       'client' => $client,
       'type' => $types,
-    ], ['id' => 'DESC']);
+    ], ['id' => 'DESC'], 20);
+    foreach ($tasks as $task) {
+      if (!self::isInternalChat($task)) return $task;
+    }
+
+    return null;
+  }
+
+  /**
+   * An employee's own /ai chat (announce {"channel":"mcp"}) is never a customer conversation: when the
+   * employee also writes to the company's WhatsApp, the message opens/joins a real request instead.
+   */
+  public static function isInternalChat(Task $task): bool
+  {
+    $announce = $task->getAnnounce(true);
+
+    return is_array($announce) && ($announce['channel'] ?? null) === 'mcp';
   }
 
   /**
