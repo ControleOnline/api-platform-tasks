@@ -369,6 +369,8 @@ class TaskInterationService
         "message" => $taskInteration->getBody(),
         "task_id" => $task->getId(),
         "file_id" => $file?->getId(),
+        // The sender stores the WhatsApp message id here, for the delivery ticks (app-community#1783).
+        "interaction_id" => $taskInteration->getId(),
       ]), 'WhatsApp', null, null, $task->getProvider());
     }
 
