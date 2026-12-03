@@ -1,0 +1,14 @@
+{
+  "version": "1.0.19",
+  "rc": 1,
+  "branch": "rc/1.0.19-rc.1",
+  "baseMaster": "86104e184b86c98461fa00c4d3f19f688f7f8810",
+  "baseTag": "v1.0.18",
+  "tasks": [
+    1783
+  ],
+  "frozen": true,
+  "repositories": {
+    "ControleOnline/api-platform-tasks": "ff4eddcde8ad7f42c7d9fa4c24a40c2ca1eca985"
+  }
+}
