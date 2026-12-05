@@ -29,7 +29,15 @@ class TaskInterationService
     private ?TicketAttendanceService $attendance = null,
     private ?ConversationContextService $contexts = null,
     private ?PeopleRoleService $roles = null,
+    private ?ConversationClassifierInterface $classifier = null,
+    private ?ConfigService $configs = null,
   ) {}
+
+  /** Days a closed request is reopened when the customer writes again (app-community#1813); 0 = never. */
+  public const REOPEN_DAYS = 'ticket-reopen-days';
+  public const DEFAULT_REOPEN_DAYS = 7;
+  /** Requests that are reopened: AI and support conversations (a won/lost CRM deal keeps its result). */
+  public const REOPEN_TYPES = ['ia', 'support'];
 
   public function addClientInteration(MessageInterface $message, Connection $connection, string $type): TaskInteration
   {
@@ -79,6 +87,8 @@ class TaskInterationService
       $provider = $connection->getPeople();
 
       $task = $this->findOpenConversationTask($provider, $client);
+      // A request of the last days comes back instead of a new one, without the menu (app-community#1813).
+      $task = $task ?: $this->reopenRecent($provider, $client, $aiAvailable);
       $triage = null;
       if (!$task) {
         $type = 'ia';
@@ -88,7 +98,9 @@ class TaskInterationService
           // The department menu is for customers; the super admin goes straight to the first context (app-community#1812).
           if (count($contexts) > 1 && !$this->isSuperAdmin($client)) {
             $triage = $this->findOpenConversationTask($provider, $client, [ConversationContextService::TRIAGE_TYPE]);
-            $choice = $triage ? $this->contexts->resolveChoice($message->getMessageContent()->getBody(), $contexts) : null;
+            $body = (string) $message->getMessageContent()->getBody();
+            // A menu option, else the AI reads the message: the menu only when the department is not clear (#1813).
+            $choice = ($triage ? $this->contexts->resolveChoice($body, $contexts) : null) ?: $this->classify($provider, $body, $contexts);
             if (!$choice) {
               // First message, or a reply that is not an option: (re)send the menu.
               $menu = $this->contexts->menuText($contexts, (bool) $triage);
@@ -97,7 +109,9 @@ class TaskInterationService
               $menuFor = $triage;
               return $this->addInteration($client, $message, $triage, 'comment', 'public');
             }
-            $task = $this->fillContext($triage, $choice);
+            $task = $triage
+              ? $this->fillContext($triage, $choice)
+              : $this->openConversation($provider, $client, $choice, $destination, $name, $isEmail);
             $welcomeFor = $task;
           }
         }
@@ -123,6 +137,58 @@ class TaskInterationService
     } catch (\Throwable) {
       return false;
     }
+  }
+
+  /** Department picked by the AI, if any; any failure just means "ask with the menu". */
+  private function classify(People $provider, string $body, array $contexts): ?string
+  {
+    if (!$this->classifier || trim($body) === '') return null;
+    try {
+      $choice = $this->classifier->classify($provider, $body, $contexts);
+    } catch (\Throwable) {
+      return null;
+    }
+
+    return in_array($choice, $contexts, true) ? $choice : null;
+  }
+
+  public function reopenDays(People $provider): int
+  {
+    $value = $this->configs?->getConfig($provider, self::REOPEN_DAYS);
+    if ($value === null || $value === '') return self::DEFAULT_REOPEN_DAYS;
+
+    return max(0, min(90, (int) $value));
+  }
+
+  /**
+   * The client's last AI/support request closed in the last days (ticket-reopen-days, default 7) is reopened,
+   * so the conversation goes on there; the AI takes it back when it is the one attending.
+   */
+  private function reopenRecent(People $provider, People $client, bool $aiAvailable): ?Task
+  {
+    $days = $this->reopenDays($provider);
+    if ($days <= 0) return null;
+
+    $tasks = $this->manager->getRepository(Task::class)->createQueryBuilder('t')
+      ->innerJoin('t.taskStatus', 's')
+      ->where('t.provider = :provider AND t.client = :client')
+      ->andWhere('t.type IN (:types) AND s.realStatus = :closed AND t.alterDate >= :since')
+      ->setParameter('provider', $provider)->setParameter('client', $client)
+      ->setParameter('types', self::REOPEN_TYPES)->setParameter('closed', 'closed')
+      ->setParameter('since', new \DateTime("-{$days} days"))
+      ->orderBy('t.alterDate', 'DESC')->setMaxResults(5)
+      ->getQuery()->getResult();
+    foreach ($tasks as $task) {
+      if (!$task instanceof Task || self::isInternalChat($task)) continue;
+      $task->setTaskStatus($this->statusService->discoveryStatus('open', 'open', (string) $task->getType()));
+      $task->setAlterDate(new \DateTime('now'));
+      if ($aiAvailable && $task->getType() === 'ia') $task->setAiAgent('auto');
+      $this->manager->flush();
+
+      return $task;
+    }
+
+    return null;
   }
 
   private function openConversation(People $provider, People $client, string $type, string $destination, string $name, bool $isEmail): Task
