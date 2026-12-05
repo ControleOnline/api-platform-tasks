@@ -28,6 +28,7 @@ class TaskInterationService
     private ?TicketRulesService $ticketRules = null,
     private ?TicketAttendanceService $attendance = null,
     private ?ConversationContextService $contexts = null,
+    private ?PeopleRoleService $roles = null,
   ) {}
 
   public function addClientInteration(MessageInterface $message, Connection $connection, string $type): TaskInteration
@@ -84,7 +85,8 @@ class TaskInterationService
         if (!$aiAvailable) {
           $contexts = $this->contexts ? $this->contexts->enabledContexts($provider) : [TicketRulesService::SUPPORT];
           $type = $contexts[0];
-          if (count($contexts) > 1) {
+          // The department menu is for customers; the super admin goes straight to the first context (app-community#1812).
+          if (count($contexts) > 1 && !$this->isSuperAdmin($client)) {
             $triage = $this->findOpenConversationTask($provider, $client, [ConversationContextService::TRIAGE_TYPE]);
             $choice = $triage ? $this->contexts->resolveChoice($message->getMessageContent()->getBody(), $contexts) : null;
             if (!$choice) {
@@ -111,6 +113,15 @@ class TaskInterationService
       $this->notify = true;
       if (isset($menuFor, $menu)) $this->sendCompanyMessage($menuFor, $menu);
       if (isset($welcomeFor)) $this->sendContextWelcome($welcomeFor);
+    }
+  }
+
+  private function isSuperAdmin(People $client): bool
+  {
+    try {
+      return $this->roles !== null && $this->roles->isSuperAdmin($client);
+    } catch (\Throwable) {
+      return false;
     }
   }
 
@@ -339,6 +350,8 @@ class TaskInterationService
 
     $connection = $this->resolveNotifyConnection($task, $announce);
     if (!$connection) return $taskInteration;
+    // Who answered, when the company shows it (app-community#1810).
+    $label = $provider && $this->attendance ? $this->attendance->replyLabel($provider, $author) : null;
 
     if (method_exists($connection, 'isEmail') && $connection->isEmail()) {
       foreach ($this->emailDestinations($announce) as $to) {
@@ -347,7 +360,7 @@ class TaskInterationService
           'task_id' => $task->getId(),
           'to' => $to,
           'subject' => 'Re: ' . $task->getName(),
-          'message' => $taskInteration->getBody(),
+          'message' => TicketAttendanceService::withLabel($label, (string) $taskInteration->getBody(), true),
         ], JSON_UNESCAPED_UNICODE), 'EmailOutbound', null, null, $task->getProvider());
       }
       return $taskInteration;
@@ -366,7 +379,7 @@ class TaskInterationService
         "action" => "sendMessage",
         "origin" => $origin,
         "destination" => $destination,
-        "message" => $taskInteration->getBody(),
+        "message" => TicketAttendanceService::withLabel($label, (string) $taskInteration->getBody()),
         "task_id" => $task->getId(),
         "file_id" => $file?->getId(),
         // The sender stores the WhatsApp message id here, for the delivery ticks (app-community#1783).
