@@ -382,11 +382,36 @@ class TaskInterationService
       'client' => $client,
       'type' => $types,
     ], ['id' => 'DESC'], 20);
-    foreach ($tasks as $task) {
-      if (!self::isInternalChat($task)) return $task;
+    $tasks = array_values(array_filter($tasks, static fn ($task): bool => $task instanceof Task && !self::isInternalChat($task)));
+    if (count($tasks) < 2) return $tasks[0] ?? null;
+
+    // Where the conversation is happening: the request with the latest public message. A request the AI just
+    // opened apart (open_separate_request) must not take the customer's answer to the question asked here
+    // (app-community#1826). Requests without public messages keep the newest-first order.
+    $latest = $this->latestPublicInteractionIds($tasks);
+    usort($tasks, static fn (Task $a, Task $b): int => [$latest[$b->getId()] ?? 0, $b->getId()] <=> [$latest[$a->getId()] ?? 0, $a->getId()]);
+
+    return $tasks[0];
+  }
+
+  /**
+   * @param list<Task> $tasks
+   * @return array<int, int> task id => id of its latest public interaction
+   */
+  protected function latestPublicInteractionIds(array $tasks): array
+  {
+    $rows = $this->manager->getRepository(TaskInteration::class)->createQueryBuilder('i')
+      ->select('IDENTITY(i.task) AS task, MAX(i.id) AS latest')
+      ->where('i.task IN (:tasks) AND i.visibility = :public')
+      ->setParameter('tasks', $tasks)->setParameter('public', 'public')
+      ->groupBy('i.task')
+      ->getQuery()->getScalarResult();
+    $out = [];
+    foreach ($rows as $row) {
+      $out[(int) $row['task']] = (int) $row['latest'];
     }
 
-    return null;
+    return $out;
   }
 
   /**
