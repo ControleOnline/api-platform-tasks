@@ -70,7 +70,12 @@ class TaskInterationService
    * - remembers the destination and the connection it came through ("conn:{id}"),
    *   so every reply leaves through the same number/mailbox.
    */
-  public function receiveCustomerMessage(MessageInterface $message, Connection $connection, string $name, bool $aiAvailable): TaskInteration
+  /**
+   * @param array{thread?: list<string>, participants?: list<string>} $email e-mail only (app-community#1799):
+   *        thread = Message-IDs this e-mail answers (In-Reply-To + References), so a reply of any participant
+   *        lands on the request of that thread; participants = the other addresses in To/Cc, who get the answers.
+   */
+  public function receiveCustomerMessage(MessageInterface $message, Connection $connection, string $name, bool $aiAvailable, array $email = []): TaskInteration
   {
     $this->notify = false;
     try {
@@ -86,7 +91,9 @@ class TaskInterationService
       }
       $provider = $connection->getPeople();
 
-      $task = $this->findOpenConversationTask($provider, $client);
+      // E-mail reply: the request of the thread, whoever of the participants answered (app-community#1799).
+      $task = $isEmail ? $this->findThreadTask($provider, (array) ($email['thread'] ?? [])) : null;
+      $task = $task ?: $this->findOpenConversationTask($provider, $client);
       // A request of the last days comes back instead of a new one, without the menu (app-community#1813).
       $task = $task ?: $this->reopenRecent($provider, $client, $aiAvailable);
       $triage = null;
@@ -121,8 +128,20 @@ class TaskInterationService
         }
       }
       $this->rememberChannel($task, $destination, $connection);
+      if ($isEmail) {
+        foreach (array_slice(self::emailList((array) ($email['participants'] ?? [])), 0, 20) as $participant) {
+          if ($participant !== $destination) $task->addAnnounce($participant);
+        }
+      }
 
-      return $this->addInteration($client, $message, $task, 'comment', 'public');
+      $interaction = $this->addInteration($client, $message, $task, 'comment', 'public');
+      // The e-mail's Message-ID: the answer goes in the same thread and replies to it find this request.
+      if ($isEmail && method_exists($message, 'getMessageId') && ($id = self::messageId((string) $message->getMessageId())) !== null) {
+        $interaction->setExternalId($id);
+        $this->manager->flush();
+      }
+
+      return $interaction;
     } finally {
       $this->notify = true;
       if (isset($menuFor, $menu)) $this->sendCompanyMessage($menuFor, $menu);
@@ -420,15 +439,28 @@ class TaskInterationService
     $label = $provider && $this->attendance ? $this->attendance->replyLabel($provider, $author) : null;
 
     if (method_exists($connection, 'isEmail') && $connection->isEmail()) {
-      foreach ($this->emailDestinations($announce) as $to) {
-        $this->integrationService->addIntegration((string) json_encode([
-          'connection_id' => $connection->getId(),
-          'task_id' => $task->getId(),
-          'to' => $to,
-          'subject' => 'Re: ' . $task->getName(),
-          'message' => TicketAttendanceService::withLabel($label, (string) $taskInteration->getBody(), true),
-        ], JSON_UNESCAPED_UNICODE), 'EmailOutbound', null, null, $task->getProvider());
-      }
+      // One e-mail to everyone of the conversation, in the same thread (app-community#1799): the customer in
+      // To, the other participants in Cc; In-Reply-To/References point to the last e-mails of the request.
+      $destinations = $this->emailDestinations($announce);
+      if ($destinations === []) return $taskInteration;
+      $references = $this->threadIds($task);
+      $from = (string) ($connection->getChannelConfigArray()['from_address'] ?? '');
+      $domain = str_contains($from, '@') ? substr($from, strrpos($from, '@') + 1) : 'controleonline.com';
+      $messageId = '<task-' . $task->getId() . '.' . $taskInteration->getId() . '.' . bin2hex(random_bytes(4)) . '@' . $domain . '>';
+      $taskInteration->setExternalId($messageId);
+      $this->manager->flush();
+      $this->integrationService->addIntegration((string) json_encode([
+        'connection_id' => $connection->getId(),
+        'task_id' => $task->getId(),
+        'to' => $destinations[0],
+        'cc' => array_slice($destinations, 1),
+        'subject' => 'Re: ' . $task->getName(),
+        'message' => TicketAttendanceService::withLabel($label, (string) $taskInteration->getBody(), true),
+        'message_id' => $messageId,
+        'in_reply_to' => $references === [] ? null : end($references),
+        'references' => $references,
+      ], JSON_UNESCAPED_UNICODE), 'EmailOutbound', null, null, $task->getProvider());
+
       return $taskInteration;
     }
 
@@ -454,6 +486,75 @@ class TaskInterationService
     }
 
     return $taskInteration;
+  }
+
+  /**
+   * The request of an e-mail thread: the one with an e-mail (received or sent) whose Message-ID is among the
+   * ids this e-mail answers. Only the company's own requests; an AI/support request closed is reopened.
+   *
+   * @param list<string> $ids
+   */
+  public function findThreadTask(People $provider, array $ids): ?Task
+  {
+    $ids = array_values(array_filter(array_map(static fn ($id): ?string => self::messageId((string) $id), $ids)));
+    if ($ids === []) return null;
+
+    $interaction = $this->latestInteractionWithExternalId($provider, array_slice($ids, -50));
+    $task = $interaction instanceof TaskInteration ? $interaction->getTask() : null;
+    if (!$task instanceof Task || self::isInternalChat($task)) return null;
+
+    $real = (string) $task->getTaskStatus()?->getRealStatus();
+    if (!in_array($real, ['open', 'pending'], true) && in_array($task->getType(), self::REOPEN_TYPES, true)) {
+      $task->setTaskStatus($this->statusService->discoveryStatus('open', 'open', (string) $task->getType()));
+      $this->manager->flush();
+    }
+
+    return $task;
+  }
+
+  /** @param list<string> $ids */
+  protected function latestInteractionWithExternalId(People $provider, array $ids): ?TaskInteration
+  {
+    return $this->manager->getRepository(TaskInteration::class)->createQueryBuilder('i')
+      ->innerJoin('i.task', 't')
+      ->where('i.externalId IN (:ids) AND t.provider = :provider')
+      ->setParameter('ids', $ids)->setParameter('provider', $provider)
+      ->orderBy('i.id', 'DESC')->setMaxResults(1)
+      ->getQuery()->getOneOrNullResult();
+  }
+
+  /** Message-IDs of the request's e-mails, oldest first (last 10), for In-Reply-To / References. */
+  private function threadIds(Task $task): array
+  {
+    $rows = $this->manager->getRepository(TaskInteration::class)->createQueryBuilder('i')
+      ->select('i.externalId')
+      ->where('i.task = :task AND i.externalId LIKE :mail')
+      ->setParameter('task', $task)->setParameter('mail', '<%@%>')
+      ->orderBy('i.id', 'DESC')->setMaxResults(10)
+      ->getQuery()->getScalarResult();
+
+    return array_reverse(array_values(array_filter(array_map(static fn (array $r): ?string => self::messageId((string) ($r['externalId'] ?? '')), $rows))));
+  }
+
+  /** "<id@host>" (angle brackets added when missing), or null when it is not a Message-ID. */
+  public static function messageId(string $value): ?string
+  {
+    $value = trim($value, " \t\r\n<>");
+    if ($value === '' || !str_contains($value, '@') || preg_match('/[\s<>]/', $value) || strlen($value) > 189) return null;
+
+    return '<' . $value . '>';
+  }
+
+  /** @return list<string> valid, lowercase, unique e-mail addresses */
+  public static function emailList(array $values): array
+  {
+    $out = [];
+    foreach ($values as $value) {
+      $value = strtolower(trim((string) $value));
+      if (filter_var($value, FILTER_VALIDATE_EMAIL)) $out[] = $value;
+    }
+
+    return array_values(array_unique($out));
   }
 
   private function resolveNotifyConnection(Task $task, array $announce): ?Connection
