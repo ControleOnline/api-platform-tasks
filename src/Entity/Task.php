@@ -145,6 +145,11 @@ class Task
     #[Groups(['task:write', 'task:read'])]
     private ?string $aiAgent = null;
 
+    /** First time the conversation went to a human analyst; null = never (app-community#1818). */
+    #[ORM\Column(name: 'human_handoff_at', type: 'datetime', nullable: true)]
+    #[Groups(['task:read'])]
+    private ?\DateTimeInterface $humanHandoffAt = null;
+
     #[ORM\Column(name: 'announce', type: 'string', nullable: true)]
     #[Groups(['task:write', 'task:read', 'order:read'])]
     private ?string $announce = null;
@@ -302,6 +307,18 @@ class Task
     public function getAiAgent(): ?string
     {
         return $this->aiAgent;
+    }
+
+    public function getHumanHandoffAt(): ?\DateTimeInterface
+    {
+        return $this->humanHandoffAt;
+    }
+
+    /** Keeps the first handoff: later handoffs do not move the date. */
+    public function markHumanHandoff(?\DateTimeInterface $at = null): self
+    {
+        $this->humanHandoffAt ??= $at ?? new DateTime('now');
+        return $this;
     }
 
     public function setAiAgent(?string $aiAgent): self
