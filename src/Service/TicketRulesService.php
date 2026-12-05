@@ -174,12 +174,19 @@ class TicketRulesService
         return $salesman instanceof People ? $salesman : null;
     }
 
+    public function reopenDays(People $company): int
+    {
+        $value = $this->configService->getConfig($company, TaskInterationService::REOPEN_DAYS);
+
+        return $value === null || $value === '' ? TaskInterationService::DEFAULT_REOPEN_DAYS : max(0, min(90, (int) $value));
+    }
+
     public function supportStrategy(People $company): string
     {
         return (string) $this->configService->getConfig($company, self::SUPPORT_STRATEGY) === 'least_open' ? 'least_open' : 'random';
     }
 
-    /** @return array{support_strategy: string, support_responders: list<int>, attendance: array, identification: array} */
+    /** @return array{support_strategy: string, support_responders: list<int>, attendance: array, identification: array, reopen_days: int} */
     public function settings(People $company): array
     {
         return [
@@ -189,6 +196,8 @@ class TicketRulesService
             'attendance' => $this->attendance?->settings($company) ?? [],
             // Who answered, on top of the replies (app-community#1810).
             'identification' => $this->attendance?->identification($company) ?? [],
+            // A closed AI/support request comes back when the customer writes within these days (#1813).
+            'reopen_days' => $this->reopenDays($company),
         ];
     }
 
@@ -206,6 +215,10 @@ class TicketRulesService
         }
         if (isset($input['attendance']) && is_array($input['attendance'])) {
             $this->attendance?->save($company, $input['attendance']);
+        }
+        if (array_key_exists('reopen_days', $input)) {
+            $days = max(0, min(90, (int) $input['reopen_days']));
+            $this->configService->addConfig($company, TaskInterationService::REOPEN_DAYS, (string) $days, $module);
         }
         if (isset($input['identification']) && is_array($input['identification'])) {
             $this->attendance?->saveIdentification($company, $input['identification']);
