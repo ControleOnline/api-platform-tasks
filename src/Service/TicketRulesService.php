@@ -179,7 +179,7 @@ class TicketRulesService
         return (string) $this->configService->getConfig($company, self::SUPPORT_STRATEGY) === 'least_open' ? 'least_open' : 'random';
     }
 
-    /** @return array{support_strategy: string, support_responders: list<int>, attendance: array} */
+    /** @return array{support_strategy: string, support_responders: list<int>, attendance: array, identification: array} */
     public function settings(People $company): array
     {
         return [
@@ -187,6 +187,8 @@ class TicketRulesService
             'support_responders' => $this->configuredIds($company, self::SUPPORT_RESPONDERS),
             // Per kind of request: AI or human first, welcome message and the AI person's name.
             'attendance' => $this->attendance?->settings($company) ?? [],
+            // Who answered, on top of the replies (app-community#1810).
+            'identification' => $this->attendance?->identification($company) ?? [],
         ];
     }
 
@@ -204,6 +206,9 @@ class TicketRulesService
         }
         if (isset($input['attendance']) && is_array($input['attendance'])) {
             $this->attendance?->save($company, $input['attendance']);
+        }
+        if (isset($input['identification']) && is_array($input['identification'])) {
+            $this->attendance?->saveIdentification($company, $input['identification']);
         }
 
         return $this->settings($company);

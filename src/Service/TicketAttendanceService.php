@@ -23,6 +23,9 @@ class TicketAttendanceService
 
     public const CONFIG = 'ticket-attendance';
     public const AI_PROVIDERS = 'ai-providers';
+    /** Who answered, at the top of the replies sent to the customer (app-community#1810). */
+    public const IDENTIFICATION = 'reply-identification';
+    public const ANALYST_SHOW = ['name', 'alias', 'both'];
     private const DEFAULT_NAMES = [TicketRulesService::SUPPORT => 'Assistente de Suporte IA', TicketRulesService::RELATIONSHIP => 'Assistente Comercial IA'];
 
     public function __construct(
@@ -141,6 +144,82 @@ class TicketAttendanceService
         $this->store($company, $changes);
 
         return $this->settings($company);
+    }
+
+    /** @return array{ai: bool, ai_label: string, analyst: bool, analyst_show: string} */
+    public function identification(People $company): array
+    {
+        $value = $this->configService->getConfig($company, self::IDENTIFICATION, true);
+        $value = is_array($value) ? $value : [];
+        $show = (string) ($value['analyst_show'] ?? 'name');
+
+        return [
+            'ai' => (bool) ($value['ai'] ?? false),
+            'ai_label' => mb_substr(trim((string) ($value['ai_label'] ?? '')), 0, 60),
+            'analyst' => (bool) ($value['analyst'] ?? false),
+            'analyst_show' => in_array($show, self::ANALYST_SHOW, true) ? $show : 'name',
+        ];
+    }
+
+    /** @param array<string, mixed> $input */
+    public function saveIdentification(People $company, array $input): array
+    {
+        $current = $this->identification($company);
+        foreach (['ai', 'analyst'] as $flag) {
+            if (array_key_exists($flag, $input)) {
+                $current[$flag] = (bool) $input[$flag];
+            }
+        }
+        if (array_key_exists('ai_label', $input)) {
+            $current['ai_label'] = mb_substr(trim((string) $input['ai_label']), 0, 60);
+        }
+        if (array_key_exists('analyst_show', $input) && in_array($input['analyst_show'], self::ANALYST_SHOW, true)) {
+            $current['analyst_show'] = (string) $input['analyst_show'];
+        }
+        $this->configService->addConfig($company, self::IDENTIFICATION, (string) json_encode($current, JSON_UNESCAPED_UNICODE), $this->configService->discoveryModule('ui-crm'));
+
+        return $current;
+    }
+
+    /**
+     * Label of who answered (AI or analyst), or null when the company does not show it. The company itself
+     * (automatic messages) and the customer never get a label.
+     */
+    public function replyLabel(People $company, ?People $author): ?string
+    {
+        if (!$author instanceof People || $author->getId() === $company->getId()) {
+            return null;
+        }
+        $settings = $this->identification($company);
+        if ($this->isAiPeople($company, $author)) {
+            $label = $settings['ai'] ? ($settings['ai_label'] !== '' ? $settings['ai_label'] : trim((string) $author->getName())) : '';
+        } else {
+            $label = $settings['analyst'] ? self::analystLabel($author, $settings['analyst_show']) : '';
+        }
+
+        return $label !== '' ? $label : null;
+    }
+
+    public static function analystLabel(People $analyst, string $show): string
+    {
+        $name = trim((string) $analyst->getName());
+        $alias = trim((string) $analyst->getAlias());
+
+        return match ($show) {
+            'alias' => $alias !== '' ? $alias : $name,
+            'both' => $alias !== '' && $alias !== $name ? "{$name} ({$alias})" : $name,
+            default => $name,
+        };
+    }
+
+    /** The message with the label on top: bold on WhatsApp, plain on e-mail. */
+    public static function withLabel(?string $label, string $body, bool $email = false): string
+    {
+        if ($label === null || $label === '' || trim($body) === '') {
+            return $body;
+        }
+
+        return ($email ? "[{$label}]" : "*[{$label}]*") . "\n" . $body;
     }
 
     public static function companyName(People $company): string
