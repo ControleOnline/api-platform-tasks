@@ -1,14 +1,18 @@
 {
-  "version": "1.0.24",
+  "version": "1.0.25",
   "rc": 1,
-  "branch": "rc/1.0.24-rc.1",
-  "baseMaster": "200755553132277879ac5a64bb5ed47560e5df01",
-  "baseTag": "v1.0.23",
+  "branch": "rc/1.0.25-rc.1",
+  "baseMaster": "9bf9ad27eb297992151225263ac7607efd9ec5d5",
+  "baseTag": "v1.0.24",
   "tasks": [
-    1826
+    214
   ],
+  "taskRepository": "ControleOnline/api-platform-mcp",
   "frozen": true,
   "repositories": {
-    "ControleOnline/api-platform-tasks": "06306f389bd854d55d89616659bab8332c1a722c"
+    "ControleOnline/api-platform-tasks": "bee6d23fa145906ec22beecc5d9e47050c0c5411"
+  },
+  "validation": {
+    "rc1": "IA #214: encerra na confirmacao do cliente, mesmo assunto reabre/continua e assunto novo cria; IA reassume chamado pendente com humano (tempo/mensagens configuraveis) e push de escalonamento com link. Delta unico task-214 sobre master."
   }
 }
