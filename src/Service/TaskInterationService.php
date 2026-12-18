@@ -201,7 +201,12 @@ class TaskInterationService
       if (!$task instanceof Task || self::isInternalChat($task)) continue;
       $task->setTaskStatus($this->statusService->discoveryStatus('open', 'open', (string) $task->getType()));
       $task->setAlterDate(new \DateTime('now'));
-      if ($aiAvailable && $task->getType() === 'ia') $task->setAiAgent('auto');
+      // The AI triages the return (same subject continues here, a new one becomes its own
+      // request, a confirmation closes it): also for support, and also on the official
+      // channel where $aiAvailable is false but the company attends AI-first (#214).
+      if ($aiAvailable || ($this->attendance && $task->getProvider()
+        && $this->attendance->first($task->getProvider(), (string) $task->getType()) === 'ai'
+        && $this->attendance->companyHasAi($task->getProvider()))) $task->setAiAgent('auto');
       $this->manager->flush();
 
       return $task;

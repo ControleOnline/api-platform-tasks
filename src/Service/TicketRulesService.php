@@ -198,6 +198,8 @@ class TicketRulesService
             'identification' => $this->attendance?->identification($company) ?? [],
             // A closed AI/support request comes back when the customer writes within these days (#1813).
             'reopen_days' => $this->reopenDays($company),
+            // AI resumes a human-pending request + escalation push people (api-platform-mcp#214).
+            'ai_resume' => $this->attendance?->resumeSettings($company) ?? ['minutes' => 30, 'messages' => 2, 'escalation_people' => []],
         ];
     }
 
@@ -219,6 +221,17 @@ class TicketRulesService
         if (array_key_exists('reopen_days', $input)) {
             $days = max(0, min(90, (int) $input['reopen_days']));
             $this->configService->addConfig($company, TaskInterationService::REOPEN_DAYS, (string) $days, $module);
+        }
+        if (isset($input['ai_resume']) && is_array($input['ai_resume'])) {
+            $resume = $input['ai_resume'];
+            if (array_key_exists('escalation_people', $resume)) {
+                // Only people who work for the company can be escalated to.
+                $resume['escalation_people'] = $this->employeeIds(
+                    $company,
+                    is_array($resume['escalation_people']) ? $resume['escalation_people'] : [],
+                );
+            }
+            $this->attendance?->saveResumeSettings($company, $resume);
         }
         if (isset($input['identification']) && is_array($input['identification'])) {
             $this->attendance?->saveIdentification($company, $input['identification']);
