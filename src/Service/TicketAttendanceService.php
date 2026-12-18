@@ -22,6 +22,12 @@ class TicketAttendanceService
     use UserTimezoneResolverTrait;
 
     public const CONFIG = 'ticket-attendance';
+    /** AI takes a human-pending request back (api-platform-mcp#214): minutes/messages/escalation people. */
+    public const RESUME_CONFIG = 'ticket-ai-resume';
+    public const RESUME_MINUTES = [0, 10, 30, 60, 120];
+    public const RESUME_MESSAGES = [1, 2, 3];
+    public const DEFAULT_RESUME_MINUTES = 30;
+    public const DEFAULT_RESUME_MESSAGES = 2;
     public const AI_PROVIDERS = 'ai-providers';
     /** Who answered, at the top of the replies sent to the customer (app-community#1810). */
     public const IDENTIFICATION = 'reply-identification';
@@ -144,6 +150,79 @@ class TicketAttendanceService
         $this->store($company, $changes);
 
         return $this->settings($company);
+    }
+
+    /**
+     * When the AI takes back a request pending with a person (api-platform-mcp#214):
+     * - minutes: customer waiting unanswered this long (0 = never by time; default 30);
+     * - messages: this many customer messages in a row without a company answer (default 2);
+     * - escalation_people: who gets the escalation push then (empty = company admins).
+     *
+     * @return array{minutes: int, messages: int, escalation_people: list<int>}
+     */
+    public function resumeSettings(People $company): array
+    {
+        $value = $this->configService->getConfig($company, self::RESUME_CONFIG, true);
+        $value = is_array($value) ? $value : [];
+        $minutes = (int) ($value['minutes'] ?? self::DEFAULT_RESUME_MINUTES);
+        $messages = (int) ($value['messages'] ?? self::DEFAULT_RESUME_MESSAGES);
+
+        return [
+            'minutes' => in_array($minutes, self::RESUME_MINUTES, true) ? $minutes : self::DEFAULT_RESUME_MINUTES,
+            'messages' => in_array($messages, self::RESUME_MESSAGES, true) ? $messages : self::DEFAULT_RESUME_MESSAGES,
+            'escalation_people' => array_values(array_unique(array_filter(array_map(
+                'intval',
+                is_array($value['escalation_people'] ?? null) ? $value['escalation_people'] : [],
+            )))),
+        ];
+    }
+
+    /** @param array{minutes?: mixed, messages?: mixed, escalation_people?: mixed} $input validated by the caller */
+    public function saveResumeSettings(People $company, array $input): array
+    {
+        $current = $this->resumeSettings($company);
+        if (array_key_exists('minutes', $input)) {
+            $minutes = (int) $input['minutes'];
+            $current['minutes'] = in_array($minutes, self::RESUME_MINUTES, true) ? $minutes : self::DEFAULT_RESUME_MINUTES;
+        }
+        if (array_key_exists('messages', $input)) {
+            $messages = (int) $input['messages'];
+            $current['messages'] = in_array($messages, self::RESUME_MESSAGES, true) ? $messages : self::DEFAULT_RESUME_MESSAGES;
+        }
+        if (array_key_exists('escalation_people', $input)) {
+            $current['escalation_people'] = array_values(array_unique(array_filter(array_map(
+                'intval',
+                is_array($input['escalation_people']) ? $input['escalation_people'] : [],
+            ))));
+        }
+        $this->configService->addConfig(
+            $company,
+            self::RESUME_CONFIG,
+            (string) json_encode($current, JSON_UNESCAPED_UNICODE),
+            $this->configService->discoveryModule('ui-crm'),
+        );
+
+        return $current;
+    }
+
+    /**
+     * Pure decision (api-platform-mcp#214): resume by message count, or by waiting time
+     * since the first unanswered customer message. No unanswered message, no resume.
+     *
+     * @param array{minutes: int, messages: int} $settings
+     */
+    public static function shouldResume(int $unanswered, ?\DateTimeInterface $firstUnansweredAt, array $settings, ?\DateTimeInterface $now = null): bool
+    {
+        if ($unanswered <= 0) {
+            return false;
+        }
+        if ($unanswered >= max(1, (int) ($settings['messages'] ?? self::DEFAULT_RESUME_MESSAGES))) {
+            return true;
+        }
+        $minutes = (int) ($settings['minutes'] ?? self::DEFAULT_RESUME_MINUTES);
+
+        return $minutes > 0 && $firstUnansweredAt !== null
+            && ($now ?? new \DateTime())->getTimestamp() - $firstUnansweredAt->getTimestamp() >= $minutes * 60;
     }
 
     /** @return array{ai: bool, ai_label: string, analyst: bool, analyst_show: string} */
