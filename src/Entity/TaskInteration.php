@@ -40,7 +40,8 @@ use DateTimeInterface;
     'registeredBy' => 'exact',
     'type' => 'exact',
     'visibility' => 'exact',
-    'read' => 'exact'
+    'read' => 'exact',
+    'status' => 'exact'
 ])]
 class TaskInteration
 {
@@ -57,6 +58,10 @@ class TaskInteration
     #[ORM\Column(name: 'visibility', type: 'string', length: 50, nullable: false)]
     #[Groups(['task_interaction:read', 'task_interaction:write'])]
     private $visibility;
+
+    #[ORM\Column(name: 'status', type: 'string', length: 50, nullable: false, options: ['default' => 'done'])]
+    #[Groups(['task_interaction:read', 'task_interaction:write'])]
+    private $status = 'done';
 
     #[ORM\Column(type: 'string', nullable: true)]
     #[Groups(['task_interaction:read', 'task_interaction:write'])]
@@ -89,10 +94,21 @@ class TaskInteration
     #[Groups(['task_interaction:read', 'task_interaction:write'])]
     private $notified;
 
+    /** Id of the message in the channel (WhatsApp wamid), app-community#1783. */
+    #[ORM\Column(name: 'external_id', type: 'string', length: 191, nullable: true)]
+    #[Groups(['task_interaction:read'])]
+    private ?string $externalId = null;
+
+    /** Delivery ticks: sent, delivered, read or failed (Meta webhook statuses). */
+    #[ORM\Column(name: 'delivery_status', type: 'string', length: 20, nullable: true)]
+    #[Groups(['task_interaction:read'])]
+    private ?string $deliveryStatus = null;
+
     public function __construct()
     {
         $this->createdAt = new DateTime('now');
         $this->visibility = 'private';
+        $this->status = 'done';
         $this->read = 0;
         $this->notified = 0;
     }
@@ -182,6 +198,17 @@ class TaskInteration
         return $this;
     }
 
+    public function getStatus()
+    {
+        return $this->status;
+    }
+
+    public function setStatus($status): self
+    {
+        $this->status = $status;
+        return $this;
+    }
+
     public function getRead()
     {
         return $this->read;
@@ -201,6 +228,30 @@ class TaskInteration
     public function setNotified($notified): self
     {
         $this->notified = $notified;
+
+        return $this;
+    }
+
+    public function getExternalId(): ?string
+    {
+        return $this->externalId;
+    }
+
+    public function setExternalId(?string $externalId): self
+    {
+        $this->externalId = $externalId;
+
+        return $this;
+    }
+
+    public function getDeliveryStatus(): ?string
+    {
+        return $this->deliveryStatus;
+    }
+
+    public function setDeliveryStatus(?string $deliveryStatus): self
+    {
+        $this->deliveryStatus = $deliveryStatus;
 
         return $this;
     }

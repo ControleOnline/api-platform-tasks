@@ -35,6 +35,9 @@ class TaskService
     private Security $security,
     private RequestStack $requestStack,
     private StatusService $statusService,
+    private ?PeopleService $peopleService = null,
+    private ?TicketRulesService $ticketRules = null,
+    private ?TicketAttendanceService $attendance = null,
   ) {
     $this->request = $this->requestStack->getCurrentRequest();
   }
@@ -72,16 +75,75 @@ class TaskService
     return $task;
   }
 
+  /**
+   * Creates an AI chat Task (type=ia) scoped to the company (provider).
+   * client defaults to the company; announce holds channel/provider metadata.
+   *
+   * @param array<string, mixed> $announceMeta
+   */
+  public function addIaTask(
+    People $company,
+    string $name,
+    array $announceMeta = []
+  ): Task {
+    $user = $this->security->getToken()?->getUser();
+    $registeredBy = $user && method_exists($user, 'getPeople') ? $user->getPeople() : $company;
 
+    $task = new Task();
+    $task->setName(mb_substr($name !== '' ? $name : 'Chat IA', 0, 50));
+    $task->setRegisteredBy($registeredBy);
+    $task->setTaskFor($registeredBy);
+    $task->setProvider($company);
+    $task->setClient($company);
+    $task->setType('ia');
+    $task->setTaskStatus($this->statusService->discoveryStatus('open', 'open', 'ia'));
+    $meta = array_merge(['channel' => 'mcp'], $announceMeta);
+    $task->setAnnounce($meta);
+
+    $this->manager->persist($task);
+    $this->manager->flush();
+
+    return $task;
+  }
+
+  /** Requests are born without a responsible person: the distribution engine picks one. */
+  public function prePersist(Task $task): Task
+  {
+    if ($this->ticketRules && TicketRulesService::isTicket($task) && !$task->getTaskFor() && $task->getProvider()) {
+      if (!$task->getAiAgent() && $this->attendance?->aiFirst($task)) {
+        // AI first: the company AI attends with no responsible person until it hands off.
+        $task->setAiAgent('auto');
+      } elseif (!$task->getAiAgent()) {
+        $responsible = $this->ticketRules->pickResponsible($task);
+        if ($responsible) {
+          $task->setTaskFor($responsible);
+        }
+      }
+    }
+
+    return $task;
+  }
+
+  /**
+   * A user only sees tasks of the companies they work for (provider, client or taskFor) and the ones
+   * where they are the client or the author. Without an authenticated person (worker, cron) nothing
+   * is filtered: background jobs run with their own tenant/company scoping.
+   */
   public function securityFilter(QueryBuilder $queryBuilder, $resourceClass = null, $applyTo = null, $rootAlias = null): void
   {
+    $me = $this->peopleService?->getMyPeople();
+    if (!$me) {
+      return;
+    }
+    $companies = $this->peopleService->getMyCompanies() ?: [0];
 
-    /*
-    $companies   = $this->peopleService->getMyCompanies();
-    $queryBuilder->andWhere(sprintf('%s.taskFor IN(:companies) OR %s.client IN(:companies) OR %s.provider IN(:companies) %s.registeredBy IN(:companies)', $rootAlias, $rootAlias));
-    $queryBuilder->setParameter('companies', $companies);
-    */
-
-    //echo $queryBuilder->getQuery()->getSQL();
+    $queryBuilder
+      ->andWhere(sprintf(
+        '%1$s.provider IN (:taskSecurityCompanies) OR %1$s.client IN (:taskSecurityCompanies) OR %1$s.taskFor IN (:taskSecurityCompanies)'
+          . ' OR %1$s.client = :taskSecurityMe OR %1$s.taskFor = :taskSecurityMe OR %1$s.registeredBy = :taskSecurityMe',
+        $rootAlias
+      ))
+      ->setParameter('taskSecurityCompanies', $companies)
+      ->setParameter('taskSecurityMe', $me);
   }
 }
